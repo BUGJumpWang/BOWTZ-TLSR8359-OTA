@@ -1,6 +1,6 @@
 import { MAX_BIN, OTA_SERVICE, OTA_DATA, INKTAG_SERVICE, INKTAG_COMMAND,
   BLE_NAME_COMMAND, inspectBin, prepareNamedBin, hex, parseIdentity, parseOtaStatus, parseOtaNotification, OTA_PHASE, checkSession,
-  classifyVerification, sendNativeBin, commitNativeBin } from './protocol.mjs?v=name18';
+  classifyVerification, sendNativeBin, commitNativeBin } from './protocol.mjs?v=5.3.9';
 
 const el = Object.fromEntries([...document.querySelectorAll('[id]')].map((node) => [node.id, node]));
 const supported = !!(window.isSecureContext && navigator.bluetooth && globalThis.crypto?.subtle);
@@ -29,15 +29,17 @@ function suffixOf(identity) {
 
 function setPhase(name, detail) {
   phase = name;
-  const labels = { idle: '未连接', connected: '已连接', sending: '正在发送', staged: '等待写入', finalizing: '正在写入', verifying: '正在核对', reconnecting: '等待重连' };
+  const labels = { idle: '未连接', connected: '已连接', sending: '正在发送', staged: '等待写入', finalizing: '正在写入', verifying: '正在核对', reconnecting: '等待重连', complete: '升级完成', unconfirmed: '升级未确认' };
   el.stateText.textContent = labels[name] || name;
-  el.stateDot.classList.toggle('ready', name !== 'idle');
+  el.stateDot.classList.toggle('ready', name !== 'idle' && name !== 'unconfirmed');
+  const finished = name === 'complete';
+  const sent = staged || target || finished || name === 'unconfirmed';
   const steps = [
     ['phaseConnect', name === 'idle' ? 'current' : 'done', name === 'idle' ? '等待选择' : '已确认'],
     ['phaseFile', selected ? 'done' : 'current', selected ? '已校验' : '尚未选择'],
-    ['phaseStage', name === 'sending' ? 'current' : (staged || target ? 'done' : ''), name === 'sending' ? '传输中' : (staged || target ? '已发送' : '未开始')],
-    ['phaseCommit', name === 'finalizing' ? 'current' : (target ? 'done' : ''), name === 'finalizing' ? '设备校验中' : (target ? 'END 已发送' : '等待红色按钮')],
-    ['phaseVerify', name === 'verifying' ? 'current' : '', name === 'verifying' ? '读取运行镜像' : '未开始'],
+    ['phaseStage', name === 'sending' ? 'current' : (sent ? 'done' : ''), name === 'sending' ? '传输中' : (sent ? '已发送' : '未开始')],
+    ['phaseCommit', name === 'finalizing' ? 'current' : (target || finished ? 'done' : ''), finished ? '已写入' : name === 'unconfirmed' ? '未确认' : name === 'finalizing' ? '设备校验中' : target ? '已提交写入' : '等待写入'],
+    ['phaseVerify', finished ? 'done' : name === 'verifying' ? 'current' : '', finished ? '核对通过' : name === 'unconfirmed' ? '未通过' : name === 'verifying' ? '读取设备信息' : name === 'reconnecting' ? '等待重连' : '未开始'],
   ];
   for (const [id, cls, text] of steps) {
     el[id].className = 'phase ' + cls;
@@ -99,11 +101,11 @@ async function command(characteristic, opcode, payload = new Uint8Array()) {
     });
     const [, response] = await deadline(() => Promise.all([
       characteristic.writeValueWithResponse(frame).then(() => { writeDone = true; }), answer,
-    ]), 8000, opcode === 4 ? '发送前状态查询 GET_STATUS' : '设备命令');
+    ]), 8000, opcode === 4 ? '设备状态查询' : '设备命令');
     return response;
   } catch (error) {
     if (opcode === 4 && error.name === 'TimeoutError' && writeDone)
-      throw Object.assign(Error('GET_STATUS 已写入，但未收到通知。'), { retryStatus: true });
+      throw Object.assign(Error('设备未响应状态查询。'), { retryStatus: true });
     throw error;
   } finally {
     if (handler) characteristic.removeEventListener('characteristicvaluechanged', handler);
@@ -114,7 +116,7 @@ async function preflightStatus(server, characteristic) {
   try { return await command(characteristic,4); }
   catch (error) {
     if (!error.retryStatus || !server.connected) throw error;
-    report('GET_STATUS 未收到通知，只重查一次设备状态，尚未发送 START。');
+    report('设备暂未响应，正在重新查询状态。');
     await sleep(300);
     if (!server.connected) throw Error('重查前蓝牙已断开。');
     return command(characteristic,4);
@@ -141,9 +143,9 @@ async function open(wanted) {
   }
 }
 
-const crcText = image => image.size ? image.size + ' B / ' + image.checksum.toString(16).padStart(8,'0').toUpperCase() : '未报告';
+
 async function readOta(ota, label = '连接检测') {
-  return parseOtaStatus(await deadline(() => ota.readValue(), 15000, label + ' · GATT 读回执'));
+  return parseOtaStatus(await deadline(() => ota.readValue(), 15000, label + ' · 读取设备状态'));
 }
 
 async function setupReceiver(connection) {
@@ -154,8 +156,7 @@ async function setupReceiver(connection) {
     connection.status = label => readOta(ota,label);
     return initial;
   }
-  const mode = 'BZO' + initial.version;
-  await deadline(() => ota.startNotifications(),8000,'订阅 ' + mode + ' 回执');
+  await deadline(() => ota.startNotifications(),8000,'订阅升级通知');
   let sequence = 0;
   connection.status = async (label,group) => {
     for (let attempt=0;attempt<3;attempt++) {
@@ -181,17 +182,17 @@ async function setupReceiver(connection) {
           Promise.race([answer,new Promise(resolve => {timer=setTimeout(()=>resolve(null),2500);})]),
         ]);
         if (state) return state;
-        if (attempt<2) report(label + ' · 未收到通知，只重查状态（' + (attempt+1) + '/2）');
+        if (attempt<2) report('正在重新查询状态（' + (attempt+1) + '/2）');
       } finally {
         clearTimeout(timer);
         ota.removeEventListener('characteristicvaluechanged',handler);
         server.device?.removeEventListener('gattserverdisconnected',disconnected);
       }
     }
-    throw Error(label + ' · ' + mode + ' 回执超时');
+    throw Error(label + ' · 设备响应超时');
   };
   if (initial.phase !== OTA_PHASE.idle) return initial;
-  return connection.status(mode + ' 通知自检');
+  return connection.status('检查升级通道');
 }
 
 async function refreshName(identitySuffix) {
@@ -248,7 +249,7 @@ el.connect.addEventListener('click', () => {
   // the user-gesture permission required to open its native chooser.
   const token = ++chooserToken;
   chooserPending = true;
-  report('正在请求浏览器蓝牙选择器。');
+  report('请在浏览器中选择价签。');
   draw();
   deadline(() => navigator.bluetooth.requestDevice({
     acceptAllDevices: true,
@@ -268,15 +269,15 @@ el.connect.addEventListener('click', () => {
     const identity = link.identity;
     const suffix = suffixOf(identity);
     if (!suffixEdited && suffix) { el.suffix.value = suffix; el.suffixCount.textContent = '6 / 6'; }
-    report('设备自报名称：' + identity.name);
+
     el.device.innerHTML = '<span class="readout-label">DEVICE</span><strong></strong><small></small>';
     el.device.querySelector('strong').textContent = identity.name + ' · 固件 ' + identity.version;
     el.device.querySelector('small').textContent = 'MAC ' + identity.mac.toUpperCase();
-    setPhase('connected', '已确认 BOWTZ ' + identity.version + ' · 运行镜像 ' + crcText(identity));
+    setPhase('connected', '已连接 ' + identity.name + ' · 固件 ' + identity.version);
     try {
       const state = await setupReceiver(link);
       link.canStage = state.phase === OTA_PHASE.idle;
-      report('BZO' + state.version + ' 接收端 · ' + (link.canStage ? '就绪' : '未空闲，等待上次会话退出') + ' · 下一块 ' + state.next + (state.mtu ? ' · MTU ' + state.mtu + ' · 连接间隔 ' + state.intervalMs + ' ms · 延迟事件数 ' + state.latency : ''));
+      report(link.canStage ? '设备就绪，请选择固件并核对名称。' : '设备正在升级，请等待上一次升级结束后再连接。');
     } catch (error) { el.device.querySelector('small').textContent += ' · ' + error.message; report(error.message); }
     if (rawBytes) await prepareImage();
   }).catch((error) => {
@@ -306,6 +307,7 @@ el.disconnect.addEventListener('click', () => {
 
 async function prepareImage() {
   const ticket = ++generation;
+  el.progress.value = 0;
   selected = undefined; draw();
   if (!rawBytes) { el.image.textContent = '尚未选择文件'; setPhase(phase); return; }
   const suffix = el.suffix.value.toUpperCase();
@@ -320,7 +322,7 @@ async function prepareImage() {
     if (ticket !== generation) return;
     selected = { bytes: customized, sha, ...info, suffix, fileName: rawFileName };
     el.image.textContent = rawFileName + ' · ' + customized.length.toLocaleString() + ' 字节\nCRC32 ' + info.checksum.toString(16).padStart(8, '0').toUpperCase() + ' · SHA-256\n' + sha;
-    el.suffixHint.textContent = '目标名称：IKT_TL_' + suffix + (legacy ? ' · 旧固件可能优先使用已存 ID，建议选 5.3.18 或更新版本。' : ' · 已写入待发送副本，重连后核对。');
+    el.suffixHint.textContent = '目标名称：IKT_TL_' + suffix + (legacy ? ' · 此固件可能保留原有名称。' : ' · 升级后自动核对。');
     setPhase(link ? 'connected' : 'idle');
   } catch (error) {
     if (ticket === generation) { el.image.textContent = error.message; el.suffixHint.textContent = '未准备好可发送的固件。'; }
@@ -355,7 +357,7 @@ el.cancel.addEventListener('click', () => aborter?.abort());
 
 async function verify() {
   if (!target) return;
-  if (!sawDisconnect) { report('END 已发送，但尚未检测到设备重启；请等待设备断开后再点“重连核对”。'); return; }
+  if (!sawDisconnect) { report('价签尚未断开，请等待设备重启后再核对。'); return; }
   setPhase('verifying', '正在重连并读取运行镜像信息。');
   const old = target;
   for (let attempt = 0; attempt < 5; ++attempt) {
@@ -367,11 +369,11 @@ async function verify() {
   }
   let after = link.identity;
   const code = classifyVerification(old.before, after, old);
-  report('升级前 ' + old.before.version + ' · ' + crcText(old.before) + '；目标 ' + crcText(old) + '；重连 ' + after.version + ' · ' + crcText(after));
+  report('升级前 ' + old.before.version + ' · 重连后 ' + after.version);
   let nameError = '';
   if (code === 'verified' && old.nameSuffix) {
     const expected = 'IKT_TL_' + old.nameSuffix;
-    report('名称核对 · 目标 ' + expected + ' · 重启读回 ' + after.name);
+    report('名称核对 · 目标 ' + expected + ' · 实际 ' + after.name);
     if (after.name !== expected) {
       try {
         const updated = await refreshName(old.nameSuffix);
@@ -397,7 +399,7 @@ async function verify() {
   el.device.querySelector('strong').textContent = after.name + ' · 固件 ' + after.version;
   el.device.querySelector('small').textContent = 'MAC ' + after.mac.toUpperCase();
   staged = undefined;
-  target = undefined; setPhase('connected'); el.confirm.checked = false;
+  target = undefined; setPhase(code === 'verified' ? 'complete' : 'unconfirmed'); el.confirm.checked = false;
   try { link.canStage = (await setupReceiver(link)).phase === OTA_PHASE.idle; }
   catch (error) { report(messages[code] + nameError + '；下一次升级：' + error.message); }
   draw();
@@ -425,57 +427,39 @@ el.start.addEventListener('click', async () => {
     const desired = image.suffix;
     report('名称 · 当前 ' + identity.name + ' → 目标 IKT_TL_' + desired);
     aborter = new AbortController();
-    setPhase('sending', '开始发送 · 目标 ' + crcText(image) + '。进度按价签回执更新。'); draw();
+    setPhase('sending', '正在发送 ' + image.fileName + '，请保持蓝牙连接。'); draw();
     const {status: getStatus,version} = link;
-    let lastConfirmed = 0, started = false;
-    report(version===3 ? 'BZO3 单组确认 · 每次只发一组，收到进度才继续。' :
-      'BZO' + version + ' 自适应限速 · 旧接收端仍受总时限约束。');
     const io = {
       connected: () => server.connected,
-      write: async data => {
-        const label = data.length===2 ? 'START' : '数据块 ' + (data[0]+256*data[1]);
-        await deadline(() => ota.writeValueWithoutResponse(data), 5000, '写入 ' + label);
-        if (data.length===2) { started=true;report('浏览器已发送 START，等待设备建会话。'); }
-      },
+      write: data => deadline(() => ota.writeValueWithoutResponse(data), 5000, '发送固件'),
       settleStart: () => sleep(version===1 ? 700 : 120),
       pause: sleep,
       readStatus: async (label,group) => {
-        const begin = performance.now();
-        const pending = setTimeout(() => report(label + ' · 已等 3 秒，上一确认块数 ' + lastConfirmed),3000);
-        try {
-          const ack = await getStatus(label,group);
-          if (ack.version!==version) throw Error('回执协议发生变化');
-          if (ack.next<=80 || Math.floor(ack.next/1024)!==Math.floor(lastConfirmed/1024))
-            report(label + ' · 会话 ' + ack.session + ' · 下一块 ' + ack.next + ' · ' + Math.round(performance.now()-begin) + ' ms');
-          if (ack.mtu && ack.next===2 && !lastConfirmed)
-            report('BZO3 每组最多 ' + Math.min(14,Math.floor((ack.mtu-12)/16)) + ' 块 · 连接间隔 ' + ack.intervalMs + ' ms');
-          lastConfirmed = ack.next;
-          return ack;
-        } catch(error) {
-          throw Error(error.message + '；已确认 ' + lastConfirmed + ' 块，' + (started ? '未提交 END，请等价签退出本次 OTA。' : '尚未发 START。'));
-        } finally { clearTimeout(pending); }
+        const ack = await getStatus(label,group);
+        if (ack.version!==version) throw Error('设备状态已改变，请重新连接。');
+        return ack;
       },
     };
     const transferStartedAt = performance.now();
     const result = await sendNativeBin(io, image.bytes, {
       signal: aborter.signal,
-      onRetry: (next,limit,reason,windowSize,gap) => report('下一块 ' + next + '，本批末尾 ' + (limit-1) + '，原因码 ' + reason + '；下批最多 ' + windowSize + ' 块' + (gap?'，间隔 '+gap+' ms':'')),
+      onRetry: () => { el.status.textContent = '正在补发未接收的数据，请保持连接。'; },
       onProgress: (sent, total) => {
         const elapsed = Math.max(0.001, (performance.now() - transferStartedAt) / 1000);
         const rate = sent / elapsed;
         const remaining = rate ? Math.max(0, (total - sent) / rate) : 0;
         const percent = Math.floor(sent * 100 / total);
         el.progress.value = percent;
-        el.status.textContent = '价签确认接收 ' + percent + '% · ' + Math.ceil(sent/16) + '/' + image.blocks + ' 块' +
+        el.status.textContent = '已接收 ' + percent + '%' +
           (sent>=1024 ? ' · ' + (rate / 1024).toFixed(2) + ' KiB/s · 预计剩余 ' + Math.ceil(remaining) + ' 秒' : '');
         draw();
       },
     });
     staged = { ...result, checksum: image.checksum, before: identity, nameSuffix: desired };
-    setPhase('staged', '价签会话 ' + result.session + ' 已收齐 ' + result.blocks + ' 块。请在 ' + Math.floor((result.until-performance.now())/1000) + ' 秒内点击“写入固件”。');
+    setPhase('staged', '固件传输完成。请在 ' + Math.floor((result.until-performance.now())/1000) + ' 秒内点击“写入固件”。');
   } catch (error) {
     if (aborter) { server.disconnect(); link = undefined; el.confirm.checked = false; }
-    const detail = aborter ? '发送未完成：' + error.message : '尚未发送 START：' + error.message;
+    const detail = aborter ? '发送未完成：' + error.message : '未开始发送：' + error.message;
     setPhase(link?.server.connected ? 'connected' : 'idle',detail);
   } finally { aborter = undefined; busy = false; draw(); }
 });
@@ -485,7 +469,7 @@ el.commit.addEventListener('click', async () => {
   const { server, ota } = link;
   const image = staged;
   busy = true; sawDisconnect = false; draw();
-  setPhase('finalizing', '核对价签会话和实际收包数量…');
+  setPhase('finalizing', '正在核对固件完整性…');
   try {
     await commitNativeBin({
       connected: () => server.connected,
@@ -496,31 +480,31 @@ el.commit.addEventListener('click', async () => {
         return deadline(() => ota.writeValueWithoutResponse(data), 5000, '提交 OTA');
       },
     }, image);
-    report('浏览器已发送 END，等待价签确认。请勿断电。');
+    if (!sawDisconnect) report('已提交写入，请勿断电。');
     let last = '', confirmed = false;
     const started = performance.now();
     while (!sawDisconnect && server.connected && performance.now() - started < 25000) {
       await sleep(350);
       if (sawDisconnect || !server.connected) break;
-      const s = await link.status('END 后核对');
+      const s = await link.status('写入状态查询');
       checkSession(s, image);
       if (s.phase === OTA_PHASE.staged && performance.now()-started < 2500) continue;
-      if (s.phase < OTA_PHASE.verifying) throw Error('价签没有确认 END，仍在等待写入');
+      if (s.phase < OTA_PHASE.verifying) throw Error('价签尚未确认写入');
       confirmed = true;
-      const detail = '价签已接收 END · CRC32 复核 ' + Math.floor(s.verified*100/s.total) + '% · 屏幕已请求 ' + s.shown + '% · BUSY ' + s.busy;
+      const detail = '正在校验固件 · ' + Math.floor(s.verified*100/s.total) + '%';
       if (detail !== last) { report(detail); last = detail; }
       if (s.verified === s.total && s.phase >= OTA_PHASE.verified && s.shown === 100) {
-        setPhase('reconnecting', '镜像复核通过，已请求完成画面。等待价签重启并重连核对，暂未确认升级。');
+        setPhase('reconnecting', '固件校验通过，等待价签重启并重连核对。');
         return;
       }
     }
-    if (server.connected && !sawDisconnect) setPhase('reconnecting', confirmed ? '已确认 END，尚未重启。请保留日志，不要重复提交。' : '未收到提交确认。');
+    if (server.connected && !sawDisconnect) setPhase('reconnecting', confirmed ? '设备尚未重启，请保持供电，不要重复提交。' : '未收到提交确认。');
   } catch (error) {
     if (!target) {
       staged = undefined; el.confirm.checked = false;
-      setPhase(server.connected ? 'connected' : 'idle','提交前检查失败，未发 END：' + error.message);
+      setPhase(server.connected ? 'connected' : 'idle','未提交写入：' + error.message);
     } else {
-      setPhase('reconnecting','提交后：' + error.message + '。等待重启核对，不会重复提交。');
+      setPhase('reconnecting','写入状态：' + error.message + '。等待重启核对，不会重复提交。');
     }
   } finally {
     if (target && (sawDisconnect || !server.connected)) {
@@ -673,21 +657,22 @@ async function ttlPrepare() {
     if (ticket !== ttlGeneration) return;
     ttlSelected = { bytes, suffix, ...info };
     el.ttlImage.textContent = ttlRawFileName + ' · ' + bytes.length.toLocaleString() + ' 字节\nCRC32 ' + info.checksum.toString(16).padStart(8, '0').toUpperCase() + ' · SHA-256\n' + sha;
-    el.ttlSuffixHint.textContent = suffix ? '目标名称：IKT_TL_' + suffix + (legacy ? ' · 旧设置可能覆盖此名称，建议选 5.3.18 或更新版本。' : ' · 已嵌入待写入副本。') : '未指定 ID，将使用已保存的名称或 MAC 后六位。';
+    el.ttlSuffixHint.textContent = suffix ? '目标名称：IKT_TL_' + suffix + (legacy ? ' · 此固件可能保留原有名称。' : ' · 已嵌入待写入副本。') : '未指定 ID，将使用已保存的名称或 MAC 后六位。';
   } catch (error) { if (ticket === ttlGeneration) { el.ttlImage.textContent = error.message; el.ttlSuffixHint.textContent = '请用原始 BIN；旧版需填六位 ID。'; } }
   ttlDraw();
 }
 async function ttlFlashWrite() {
   const firmware = ttlSelected.bytes; const total = firmware.length; let address = 0;
+  ttlSetProgress(0);
   await ttlFlashWriteEnable(); await ttlFlashUnlock(); await sleep(1500);
   while (address < total) {
-    if ((address & 0x0fff) === 0) { ttlReport('擦除 Flash 扇区 0x' + address.toString(16).padStart(6, '0').toUpperCase()); await ttlSectorErase(address); }
+    if ((address & 0x0fff) === 0) { el.ttlStatus.textContent = '正在准备写入区域…'; await ttlSectorErase(address); }
     const length = Math.min(256, total - address);
-    ttlReport('写入 Flash ' + length + ' 字节，地址 0x' + address.toString(16).padStart(6, '0').toUpperCase());
+    el.ttlStatus.textContent = '正在写入固件，请勿断电或拔出串口。';
     await ttlWriteFlashBlock(address, firmware.subarray(address, address + length));
     address += length; ttlSetProgress(address * 100 / total);
   }
-  ttlReport('写入完成，正在软复位。'); await ttlSoftReset(); ttlReport('TTL 线刷完成，设备正在重启。');
+  ttlReport('正在重启价签。'); await ttlSoftReset();
 }
 async function ttlAction(action, success) {
   if (!ttlSerial?.opened || ttlBusy) return;
@@ -727,10 +712,13 @@ el.ttlSuffix.addEventListener('input', () => { el.ttlSuffix.value = el.ttlSuffix
 el.ttlWrite.addEventListener('click', () => {
   if (!ttlSelected || el.ttlWrite.disabled || ttlSelected.suffix !== el.ttlSuffix.value) return;
   const name = ttlSelected.suffix ? 'IKT_TL_' + ttlSelected.suffix : '未指定 ID';
-  ttlAction(ttlFlashWrite, 'TTL 发送完成 · ' + name + '。请在 BLE 页连接核对设备自报名称。');
+  ttlAction(ttlFlashWrite, 'TTL 发送完成 · ' + name + '。请在蓝牙升级页重连并核对版本和名称。');
 });
 el.ttlUnlock.addEventListener('click', () => ttlAction(async () => { await ttlFlashWriteEnable(); await ttlFlashUnlock(); await sleep(1500); }, 'Flash 已解锁。'));
-el.ttlErase.addEventListener('click', () => ttlAction(async () => { await ttlFlashWriteEnable(); await ttlFlashEraseAll(); await sleep(3500); }, 'Flash 全片擦除完成。'));
+el.ttlErase.addEventListener('click', () => {
+  if (!window.confirm('全片擦除会删除固件、设备身份和全部设置，且无法撤销。确定继续？')) return;
+  ttlAction(async () => { await ttlFlashWriteEnable(); await ttlFlashEraseAll(); await sleep(3500); }, '全片擦除指令已发送。');
+});
 el.ttlReset.addEventListener('click', () => ttlAction(ttlSoftReset, '设备已软复位。'));
 el.ttlSuffixCount.textContent = el.ttlSuffix.value.length + ' / 6';
 ttlSetTab('ble'); ttlDraw();

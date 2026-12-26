@@ -116,13 +116,13 @@ export function classifyVerification(before, after, target) {
 }
 
 export const OTA_PHASE = Object.freeze({ idle: 0, receiving: 1, staged: 2, verifying: 3, verified: 4, submitted: 5, failed: 6 });
-const reasons = ['正常', '块序号不连续', '分块 CRC16 错误', '镜像头无效', 'END 索引或长度不匹配',
+const reasons = ['正常', '块序号不连续', '分块 CRC16 错误', '镜像头无效', '提交数据与固件长度不匹配',
   '备用区地址或启动头不符', '备用区 CRC32 不匹配', 'ATT 帧长度错误'];
 
 export function parseOtaStatus(value) {
   const v = value instanceof DataView ? value : view(value);
   if (v.byteLength !== 20 || ![0x425a4f01,0x425a4f02,0x425a4f03].includes(v.getUint32(0)))
-    throw Error('未读到 BZO1/BZO2/BZO3 收包状态。请先用 TTL 安装 v5.3.14，重连后确认版本。');
+    throw Error('当前固件不支持此方式升级，请先通过 TTL 线刷安装正式版固件。');
   const state = { version: v.getUint8(3), phase: v.getUint8(4), error: v.getUint8(5), session: v.getUint16(6,true),
     next: v.getUint16(8,true), total: v.getUint32(10,true), verified: v.getUint32(14,true),
     shown: v.getUint8(18), busy: v.getUint8(19) };
@@ -177,14 +177,14 @@ export async function sendNativeBin(io, bytes, { signal, onProgress = () => {},
     if (now() >= until) throw Error('达到传输时限，未提交结束命令。');
   };
   check();
-  const idle = await io.readStatus('START 前空闲检查');
-  if (idle.version===3 && !(idle.mtu>=28)) throw Error('ATT MTU 不足 28，请断开重连，未发 START。');
-  if (idle.phase !== OTA_PHASE.idle) throw Error('价签仍在上次 OTA 会话中，未发送 START。');
+  const idle = await io.readStatus('发送前检查');
+  if (idle.version===3 && !(idle.mtu>=28)) throw Error('蓝牙连接的 MTU 过小，请断开重连。');
+  if (idle.phase !== OTA_PHASE.idle) throw Error('上一次升级尚未结束，请稍后重新连接。');
   check();
   await io.write(START);
   if (io.settleStart) await io.settleStart();
   check();
-  const first = await io.readStatus('START 后建会话');
+  const first = await io.readStatus('启动传输');
   const session = first.session;
   if (idle.version!==first.version || !session || first.phase !== OTA_PHASE.receiving || first.next || first.total || first.error)
     throw Error('价签未确认新 OTA 会话，停止发送。');
@@ -245,9 +245,9 @@ export async function sendNativeBin(io, bytes, { signal, onProgress = () => {},
 
 export async function commitNativeBin(io, staged, now = () => performance.now()) {
   if (!io.connected()) throw Error('BLE 已断开，未提交结束命令。');
-  const state = await io.readStatus('END 前复查');
+  const state = await io.readStatus('写入前检查');
   checkSession(state,staged);
   if (state.phase !== OTA_PHASE.staged || !io.connected() || !(now() < staged.until))
-    throw Error('价签未就绪或提交窗口已过，未发送 END。');
+    throw Error('价签未就绪或已超过写入时限，请重新连接。');
   await io.write(buildEndFrame(staged.blocks));
 }

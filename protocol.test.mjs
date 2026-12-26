@@ -43,7 +43,7 @@ function identity(board='BOWTZ',name='IKT_TL_123456',size=72,crc=42) {
   const b = new Uint8Array(23 + board.length + name.length);
   b.set([1,board.length,name.length,0,1,0xaa,0xbb,0xcc,0x12,0x34,0x56]);
   const v=new DataView(b.buffer);
-  v.setUint32(11,0x050307,true);v.setUint32(15,size,true);v.setUint32(19,crc,true);
+  v.setUint32(11,0x050309,true);v.setUint32(15,size,true);v.setUint32(19,crc,true);
   b.set(new TextEncoder().encode(board+name),23);
   return b;
 }
@@ -51,7 +51,7 @@ function identity(board='BOWTZ',name='IKT_TL_123456',size=72,crc=42) {
 test('GET_DEVICE_INFO enforces BOWTZ and matches the original MAC and installed image', () => {
   const before=parseIdentity(identity('BOWTZ','IKT_TL_123456',0,0)), after=parseIdentity(identity());
   const target={size:72,checksum:42};
-  assert.equal(after.version,'5.3.7');
+  assert.equal(after.version,'5.3.9');
   assert.throws(() => parseIdentity(identity('Hanshow')), /BOWTZ/);
   assert.equal(parseIdentity(identity('BOWTZ','IKT_TL_A1B2C3')).name,'IKT_TL_A1B2C3');
   assert.throws(() => parseIdentity(identity().subarray(0,22)), /身份/);
@@ -96,7 +96,7 @@ test('staging preserves every byte, requires fresh confirmation, and never auto-
 
 test('BZO1 parses subviews and rejects legacy zero reads, failed CRC and stale sessions', async () => {
   const v=new DataView(new ArrayBuffer(23),3);
-  assert.throws(()=>parseOtaStatus(v),/BZO1/);
+  assert.throws(()=>parseOtaStatus(v),/TTL/);
   v.setUint32(0,0x425a4f01);v.setUint8(4,2);v.setUint16(6,11,true);
   v.setUint16(8,6500,true);v.setUint32(10,104000,true);
   const s=parseOtaStatus(v);
@@ -106,7 +106,7 @@ test('BZO1 parses subviews and rejects legacy zero reads, failed CRC and stale s
   const data=parseOtaStatus(v);assert.equal(data.verified,0);assert.equal(data.mtu,247);
   assert.equal(data.intervalMs,30);assert.equal(data.latency,2);
   const io=fake(),staged=await sendNativeBin(io,fixture());
-  await assert.rejects(commitNativeBin(io,staged,()=>staged.until),/窗口/);
+  await assert.rejects(commitNativeBin(io,staged,()=>staged.until),/写入时限/);
   ++io.state.session;
   await assert.rejects(commitNativeBin(io,staged),/会话/);
   assert.equal(io.writes.length,staged.blocks+1);
@@ -170,7 +170,7 @@ test('BZO3 respects MTU, retries only from confirmed offsets and renews only on 
 });
 
 test('timeout identifies exact read position, never sends data past a failed ACK or replays START', async ()=>{
-  for(const [point,count] of [['START 前空闲检查',0],['START 后建会话',1],['数据块 0–0 / 33',2],['数据块 2–15 / 33',17]]){
+  for(const [point,count] of [['发送前检查',0],['启动传输',1],['数据块 0–0 / 33',2],['数据块 2–15 / 33',17]]){
     const io=fake(),read=io.readStatus;io.state.version=1;
     io.readStatus=async label=>{if(label===point)throw Error(label+' 超时');return read();};
     await assert.rejects(sendNativeBin(io,fixture(516)),error=>error.message===point+' 超时');

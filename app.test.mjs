@@ -42,7 +42,7 @@ test('page uses receiver feedback; reboot to old image cannot rename or replay E
     }
     else if(op===3){
       reply=new Uint8Array(41);reply.set([1,5,13,0,1,1,2,3,0x12,0x34,0x56]);
-      const view=new DataView(reply.buffer);view.setUint32(11,installed?0x05030b:0x05030a,true);
+      const view=new DataView(reply.buffer);view.setUint32(11,installed?0x050309:0x050308,true);
       view.setUint32(15,installed?.size??64,true);view.setUint32(19,installed?.checksum??13,true);
       reply.set(new TextEncoder().encode('BOWTZIKT_TL_'+name),23);
     }else if(op===0x7a){++renames;name=String.fromCharCode(...payload);reply=payload;}
@@ -118,15 +118,14 @@ test('page uses receiver feedback; reboot to old image cannot rename or replay E
   assert.equal(ui.suffix.value,'AB1289');
   for(const expected of ['不一致','不一致','升级确认']){
     if(ends===1){
-      assert.match(ui.log.textContent,/START 后建会话/);
-      assert.match(ui.log.textContent,/数据块 2–15/);
+      assert.doesNotMatch(ui.log.textContent,/BZO[123]|START|END|数据块|BUSY|GET_STATUS/);
       ui.disconnect.trigger('click');protocol=2;
-      ui.connect.trigger('click');await until(()=>ui.status.textContent.includes('BZO2 接收端 · 就绪')&&!ui.disconnect.disabled);
+      ui.connect.trigger('click');await until(()=>ui.status.textContent.includes('设备就绪')&&!ui.disconnect.disabled);
       ui.suffix.value='AB1289';ui.suffix.trigger('input');
     }
     if(ends===2){
       ui.disconnect.trigger('click');protocol=3;
-      ui.connect.trigger('click');await until(()=>ui.status.textContent.includes('BZO3 接收端 · 就绪')&&!ui.disconnect.disabled);
+      ui.connect.trigger('click');await until(()=>ui.status.textContent.includes('设备就绪')&&!ui.disconnect.disabled);
       ui.suffix.value='AB1289';ui.suffix.trigger('input');
     }
     ui.confirm.checked=true;ui.confirm.trigger('change');await until(()=>!ui.start.disabled);
@@ -134,14 +133,17 @@ test('page uses receiver feedback; reboot to old image cannot rename or replay E
     assert.equal(renames,0);ui.commit.trigger('click');
     await until(()=>ui.status.textContent.includes(expected)&&!ui.disconnect.disabled);
     assert.equal(ui.commit.disabled,true);assert.equal(renames,installed?1:0);
+    assert.equal(ui.stateText.textContent,installed?'升级完成':'升级未确认');
+    assert.equal(ui.phaseVerify.querySelector('small').textContent,installed?'核对通过':'未通过');
   }
-  assert.equal(statusCalls,4);assert.match(ui.log.textContent,/GET_STATUS 未收到通知/);
+  assert.doesNotMatch(ui.log.textContent,/BZO[123]|START|END|数据块|BUSY|GET_STATUS|MTU|原因码|连接间隔/);
+  assert.equal(statusCalls,4);assert.match(ui.log.textContent,/正在重新查询状态/);
   assert.equal(finalPolls,1);assert.match(ui.log.textContent,/等待价签重启并重连核对/);
-  assert.doesNotMatch(ui.log.textContent,/END 后核对 · 未收到通知/);
+  assert.doesNotMatch(ui.log.textContent,/写入状态查询 · 正在重新查询/);
   assert.ok(missingGroupAck);assert.equal(groups,4);
   assert.equal(ends,3);assert.equal(name,'AB1289');
   assert.equal(starts,3);assert.equal(readsDuringV2,0);assert.ok(queries>5);
-  assert.equal(dropped,true);assert.match(ui.log.textContent,/只重查状态/);
+  assert.equal(dropped,true);assert.match(ui.log.textContent,/正在重新查询状态（1/);
   assert.equal(Buffer.from(received.subarray(70,80)).toString(),'BNM1AB1289');
   assert.match(ui.log.textContent,/名称核对 · 目标 IKT_TL_AB1289/);
 });
